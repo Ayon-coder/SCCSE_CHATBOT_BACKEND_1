@@ -1,0 +1,30 @@
+# Backend Environment Files
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs
+*.log
+
+# Debug files
+test_*.py
+results.txt
+results_final.txt
+
+serviceAccountKey.json
