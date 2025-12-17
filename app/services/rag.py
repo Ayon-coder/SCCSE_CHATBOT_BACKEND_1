@@ -1,30 +1,16 @@
 """
 RAG (Retrieval Augmented Generation) service functions.
+
+Uses the provider pattern for embedding generation and vector search.
 """
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
+from typing import List, Optional
 
-from google import genai
-from google.cloud import firestore
-from google.cloud.firestore_v1.base_vector_query import DistanceMeasure
-from google.cloud.firestore_v1.vector import Vector
-from google.genai import types
-
-from app.config import (
-    EMBEDDING_DIMENSIONALITY,
-    EMBEDDING_MODEL_ID,
-    EMBEDDING_TIMEOUT_SECONDS,
-    FIRESTORE_QUERY_TIMEOUT_SECONDS,
-    FIRESTORE_VECTOR_COLLECTION,
-    FIRESTORE_VECTOR_FIELD,
-    RAG_CACHE_SIZE,
-    RAG_SIMILARITY_THRESHOLD,
-    RAG_TOP_K,
-    get_logger,
-)
+from app.config import settings, get_logger
 from app.state import AppState
+from app.providers.database.interface import VectorSearchResult
 
 logger = get_logger("rag")
 
@@ -75,80 +61,26 @@ def should_skip_rag(query: str, history: list) -> bool:
     return False
 
 
-async def generate_embedding(
+def _convert_to_rag_results(results: List[VectorSearchResult]) -> List[RAGResult]:
+    """Convert provider results to RAGResult format."""
+    return [RAGResult(text=r.text, score=r.score) for r in results]
+
+
+async def get_rag_context(
     query: str,
-    client: genai.Client,
-) -> list[float] | None:
-    """Generate embedding vector for a query string."""
-    try:
-        response = await asyncio.wait_for(
-            client.aio.models.embed_content(
-                model=EMBEDDING_MODEL_ID,
-                contents=query,
-                config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSIONALITY),
-            ),
-            timeout=EMBEDDING_TIMEOUT_SECONDS,
-        )
-
-        if response.embeddings:
-            return list(response.embeddings[0].values)
-        return None
-
-    except asyncio.TimeoutError:
-        logger.warning("Embedding generation timed out after %.1fs", EMBEDDING_TIMEOUT_SECONDS)
-        return None
-    except Exception as exc:
-        logger.error("Embedding generation failed: %s", exc)
-        return None
-
-
-async def query_vector_store(
-    embedding: list[float],
-    db: firestore.AsyncClient,
-) -> list[RAGResult]:
-    """Query Firestore vector store for similar documents."""
-    try:
-        vector = Vector(embedding)
-        coll_ref = db.collection(FIRESTORE_VECTOR_COLLECTION)
-
-        query_task = coll_ref.find_nearest(
-            vector_field=FIRESTORE_VECTOR_FIELD,
-            query_vector=vector,
-            distance_measure=DistanceMeasure.COSINE,
-            limit=RAG_TOP_K,
-            distance_result_field="distance",
-        ).get()
-
-        results = await asyncio.wait_for(query_task, timeout=FIRESTORE_QUERY_TIMEOUT_SECONDS)
-
-        rag_results: list[RAGResult] = []
-        for doc in results:
-            doc_dict = doc.to_dict()
-            text = doc_dict.get("text", "")
-            distance = doc_dict.get("distance", 1.0)
-            # Convert cosine distance to similarity: similarity = 1 - distance
-            similarity = max(0.0, 1.0 - distance)
-
-            if text and similarity >= RAG_SIMILARITY_THRESHOLD:
-                rag_results.append(RAGResult(text=text, score=similarity))
-
-        rag_results.sort(key=lambda x: x.score, reverse=True)
-        return rag_results
-
-    except asyncio.TimeoutError:
-        logger.warning("Vector store query timed out after %.1fs", FIRESTORE_QUERY_TIMEOUT_SECONDS)
-        return []
-    except Exception as exc:
-        logger.error("Vector store query failed: %s", exc)
-        return []
-
-
-async def get_rag_context(query: str, state: AppState, history: list = None) -> list[RAGResult]:
-    """Get RAG context for a user query with caching and skip logic."""
+    state: AppState,
+    history: Optional[list] = None
+) -> List[RAGResult]:
+    """
+    Get RAG context for a user query with caching and skip logic.
+    
+    Uses the embedding and database providers from AppState.
+    """
     if should_skip_rag(query, history or []):
         return []
 
     # Check cache
+    cache_size = settings.RAG_CACHE_SIZE if settings else 1000
     if query in _rag_cache:
         logger.info("RAG Cache Hit: '%s'", query[:30])
         # Move to end (LRU)
@@ -156,22 +88,36 @@ async def get_rag_context(query: str, state: AppState, history: list = None) -> 
         _rag_cache[query] = results
         return results
 
-    if not state.db:
-        logger.debug("RAG skipped: Firestore not initialized")
+    # Check provider availability
+    if not state.embedding_provider.is_available():
+        logger.warning("RAG skipped: Embedding provider not available")
         return []
 
-    if not state.rag_client:
-        logger.warning("RAG skipped: RAG client not initialized")
+    if not state.database_provider.is_available():
+        logger.debug("RAG skipped: Database provider not available")
         return []
 
-    embedding = await generate_embedding(query, state.rag_client)
+    # Generate embedding
+    embedding = await state.embedding_provider.generate_embedding(query)
     if not embedding:
+        logger.warning("RAG skipped: Failed to generate embedding")
         return []
 
-    results = await query_vector_store(embedding, state.db)
+    # Query vector store using provider
+    top_k = settings.RAG_TOP_K if settings else 2
+    threshold = settings.RAG_SIMILARITY_THRESHOLD if settings else 0.3
     
-    # Update cache
-    if len(_rag_cache) >= RAG_CACHE_SIZE:
+    search_results = await state.database_provider.search_similar(
+        embedding=embedding,
+        top_k=top_k,
+        similarity_threshold=threshold,
+    )
+    
+    # Convert to RAGResult format
+    results = _convert_to_rag_results(search_results)
+    
+    # Update cache with LRU eviction
+    if len(_rag_cache) >= cache_size:
         _rag_cache.pop(next(iter(_rag_cache)))  # Remove first (oldest) item
     
     _rag_cache[query] = results

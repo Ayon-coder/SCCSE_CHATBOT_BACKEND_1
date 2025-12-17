@@ -1,29 +1,24 @@
 """
 Chat generation service functions.
+
+Uses the provider pattern for LLM chat completion.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime, timezone
-from typing import AsyncIterator
+from typing import AsyncIterator, List
 
-import groq
-
-from app.config import (
-    CHAT_COMPLETION_TIMEOUT_SECONDS,
-    GROQ_MODEL_ID,
-    GENERATION_TEMPERATURE,
-    STREAM_ERROR_MESSAGE,
-    get_logger,
-)
+from app.config import settings, get_logger
 from app.models import ChatMessage
 from app.services.rag import RAGResult
+from app.providers.llm.interface import LLMProviderInterface
+from app.providers.llm.interface import ChatMessage as ProviderChatMessage
 
 logger = get_logger("chat")
 
 
-def build_prompt(user_message: str, rag_results: list[RAGResult]) -> str:
+def build_prompt(user_message: str, rag_results: List[RAGResult]) -> str:
     """Build structured JSON prompt with RAG context, query, and metadata."""
     payload = {
         "meta": {
@@ -43,46 +38,63 @@ def build_prompt(user_message: str, rag_results: list[RAGResult]) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
 
+def _convert_history_to_provider_format(
+    history: List[ChatMessage],
+    system_instruction: str,
+    prompt: str,
+) -> List[ProviderChatMessage]:
+    """
+    Convert internal chat history to provider message format.
+    
+    Args:
+        history: List of ChatMessage from the request
+        system_instruction: System prompt
+        prompt: Current user prompt
+        
+    Returns:
+        List of ProviderChatMessage ready for the LLM
+    """
+    messages = [ProviderChatMessage(role="system", content=system_instruction)]
+    
+    # Convert history
+    for msg in history:
+        role = "user" if msg.role == "user" else "assistant"
+        content = "".join(msg.parts)
+        messages.append(ProviderChatMessage(role=role, content=content))
+    
+    # Add current user prompt
+    messages.append(ProviderChatMessage(role="user", content=prompt))
+    
+    return messages
+
+
 async def generate_chat_stream(
     prompt: str,
-    history: list[ChatMessage],
+    history: List[ChatMessage],
     system_instruction: str,
-    client: groq.AsyncGroq,
+    llm_provider: LLMProviderInterface,
 ) -> AsyncIterator[str]:
     """
-    Generate streaming response using Groq (OpenAI-compatible) API.
+    Generate streaming response using the configured LLM provider.
+    
+    This function is provider-agnostic - the actual implementation
+    (Groq, Gemini, etc.) is selected via configuration.
     """
+    if not settings:
+        yield settings.STREAM_ERROR_MESSAGE if settings else "[Error: Configuration not loaded]"
+        return
+    
+    # Convert to provider format
+    messages = _convert_history_to_provider_format(history, system_instruction, prompt)
+    
     try:
-        messages = [{"role": "system", "content": system_instruction}]
-        
-        # Convert internal history to Groq format
-        for msg in history:
-            role = "user" if msg.role == "user" else "assistant"
-            content = "".join(msg.parts)
-            messages.append({"role": role, "content": content})
-
-        # Add the new user prompt
-        messages.append({"role": "user", "content": prompt})
-
-        stream = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=GROQ_MODEL_ID,
-                messages=messages,
-                temperature=GENERATION_TEMPERATURE,
-                stream=True,
-                max_tokens=4096, # Set a reasonable limit or make configurable
-            ),
-            timeout=CHAT_COMPLETION_TIMEOUT_SECONDS,
-        )
-
-        async for chunk in stream:
-            content = chunk.choices[0].delta.content
-            if content:
-                yield content
-
-    except asyncio.TimeoutError:
-        logger.error("Chat generation timed out after %.1fs", CHAT_COMPLETION_TIMEOUT_SECONDS)
-        yield STREAM_ERROR_MESSAGE
-    except Exception as exc:
-        logger.error("Stream generation error: %s", exc)
-        yield STREAM_ERROR_MESSAGE
+        async for chunk in llm_provider.generate_stream(
+            messages=messages,
+            temperature=settings.GENERATION_TEMPERATURE,
+            max_tokens=settings.MAX_COMPLETION_TOKENS,
+        ):
+            yield chunk
+            
+    except Exception as e:
+        logger.error("Stream generation error: %s", e)
+        yield settings.STREAM_ERROR_MESSAGE

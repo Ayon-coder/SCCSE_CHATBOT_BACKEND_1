@@ -1,5 +1,10 @@
 """
 FastAPI application initialization, middleware, and lifespan management.
+
+This module follows the service-as-architecture pattern with:
+- Provider-based hot-swappable components
+- Centralized configuration via Settings class
+- Clean exception handling
 """
 from __future__ import annotations
 
@@ -12,7 +17,8 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
-from app.config import CORS_ORIGINS, RATE_LIMIT, get_logger
+from app.config import settings, get_logger
+from app.exceptions import ChatbotException
 from app.state import AppState
 from app.routes import health, chat as chat_routes
 
@@ -23,16 +29,20 @@ logger = get_logger("server")
 async def lifespan(app: FastAPI):
     """Application lifespan manager for startup and shutdown."""
     logger.info("SC-CSE Chatbot Server Starting...")
+    logger.info("Configuration: LLM=%s | Embedding=%s | Database=%s",
+                settings.LLM_PROVIDER if settings else "N/A",
+                settings.EMBEDDING_PROVIDER if settings else "N/A",
+                settings.DATABASE_PROVIDER if settings else "N/A")
 
     try:
         app_state = await AppState.create()
         app.state.app_state = app_state
         logger.info("Application state initialized successfully")
         logger.info(
-            "API Keys: %d | Firestore: %s | RAG Client: %s",
-            app_state.key_pool.count,
-            bool(app_state.db),
-            bool(app_state.rag_client),
+            "Ready: LLM=%s | Embedding=%s | Database=%s",
+            app_state.llm_provider.is_available(),
+            app_state.embedding_provider.is_available(),
+            app_state.database_provider.is_available(),
         )
     except Exception as exc:
         logger.critical("Startup failed: %s", exc)
@@ -40,14 +50,17 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    # Cleanup
     logger.info("Shutting down...")
+    if hasattr(app.state, "app_state"):
+        await app.state.app_state.database_provider.close()
 
 
 # Create FastAPI app
 app = FastAPI(
     title="SC-CSE Chatbot API",
-    description="Async chatbot API with RAG",
-    version="2.3.0",
+    description="Async chatbot API with RAG and hot-swappable providers",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -57,8 +70,9 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # CORS Configuration
-# CORS spec: credentials=True is invalid with wildcard origin
-_allow_credentials = CORS_ORIGINS != ["*"]
+cors_origins = settings.CORS_ORIGINS if settings else ["*"]
+_allow_credentials = cors_origins != ["*"]
+
 if not _allow_credentials:
     logger.warning(
         "CORS: Using wildcard origin '*'. Credentials disabled. Set CORS_ORIGINS for credential support."
@@ -66,16 +80,31 @@ if not _allow_credentials:
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
+    allow_origins=cors_origins,
     allow_credentials=_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+# Custom exception handler for ChatbotException
+@app.exception_handler(ChatbotException)
+async def chatbot_exception_handler(request: Request, exc: ChatbotException) -> JSONResponse:
+    """Handle custom chatbot exceptions."""
+    logger.warning("ChatbotException on %s: %s", request.url.path, exc.message)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": exc.message,
+            "error_type": exc.__class__.__name__,
+        },
+    )
+
+
 # Global exception handler
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Handle unhandled exceptions."""
     logger.error("Unhandled exception on %s: %s", request.url.path, exc)
     return JSONResponse(
         status_code=500,
@@ -87,8 +116,9 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 app.include_router(health.router)
 
 # Add chat endpoint with rate limiting
-# We need to apply the limiter decorator directly here
-@limiter.limit(RATE_LIMIT)
+rate_limit = settings.RATE_LIMIT if settings else "100/minute"
+
+@limiter.limit(rate_limit)
 @app.post("/chat", tags=["Chat"])
 async def chat_endpoint(
     request: Request,

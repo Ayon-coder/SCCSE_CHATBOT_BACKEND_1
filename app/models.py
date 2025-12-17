@@ -7,8 +7,10 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.config import MAX_MESSAGE_LENGTH
+from app.config import settings
 
+# Get max message length from settings
+_MAX_MESSAGE_LENGTH = settings.MAX_MESSAGE_LENGTH if settings else 10000
 ALLOWED_ROLES: set[str] = {"user", "model"}
 
 
@@ -30,14 +32,14 @@ class ChatMessage(BaseModel):
         if len(v) > 50:
             raise ValueError("Too many parts (max 50)")
         for i, part in enumerate(v):
-            if len(part) > MAX_MESSAGE_LENGTH:
-                raise ValueError(f"Part {i} exceeds max length of {MAX_MESSAGE_LENGTH}")
+            if len(part) > _MAX_MESSAGE_LENGTH:
+                raise ValueError(f"Part {i} exceeds max length of {_MAX_MESSAGE_LENGTH}")
         return v
 
 
 class ChatRequest(BaseModel):
     """Incoming chat request payload."""
-    message: str = Field(..., max_length=MAX_MESSAGE_LENGTH)
+    message: str = Field(..., max_length=_MAX_MESSAGE_LENGTH)
     history: list[ChatMessage] = []
 
 
