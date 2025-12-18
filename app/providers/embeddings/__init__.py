@@ -4,7 +4,7 @@ Embedding Provider - Factory module for embedding generation.
 Selects the appropriate embedding implementation based on configuration.
 """
 
-from ..config import settings, get_logger
+from app.config import settings, get_logger
 from .interface import EmbeddingProviderInterface
 
 logger = get_logger("embeddings.provider")

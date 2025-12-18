@@ -4,7 +4,7 @@ Database Provider - Factory module for vector store operations.
 Selects the appropriate database implementation based on configuration.
 """
 
-from ..config import settings, get_logger
+from app.config import settings, get_logger
 from .interface import DatabaseProviderInterface
 
 logger = get_logger("database.provider")

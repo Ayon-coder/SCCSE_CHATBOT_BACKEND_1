@@ -4,7 +4,7 @@ LLM Provider - Factory module for chat completion providers.
 Selects the appropriate LLM implementation based on configuration.
 """
 
-from ..config import settings, get_logger
+from app.config import settings, get_logger
 from .interface import LLMProviderInterface
 
 logger = get_logger("llm.provider")
