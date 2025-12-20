@@ -3,7 +3,7 @@ import json
 
 def generate_base64_creds():
     try:
-        with open("C:\\Users\\Ayon\\python_proj\\github_manger\\SC-CSE-Chatbot\\chatbot\\backend\\serviceAccountKey.json", "rb") as f:
+        with open("serviceAccountKey.json", "rb") as f:
             encoded = base64.b64encode(f.read()).decode("utf-8")
             print("\nCopy this string for your FIREBASE_CREDS_BASE64 environment variable:\n")
             print(encoded)

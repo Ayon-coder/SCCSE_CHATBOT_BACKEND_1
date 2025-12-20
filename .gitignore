@@ -23,7 +23,6 @@ ENV/
 *.log
 
 # Debug files
-test_*.py
 results.txt
 results_final.txt
 
