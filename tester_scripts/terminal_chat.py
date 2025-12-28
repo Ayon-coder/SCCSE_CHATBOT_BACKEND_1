@@ -5,13 +5,15 @@ Connects to localhost backend and provides an interactive chat experience.
 """
 
 import asyncio
+import os
 import aiohttp
 import sys
 from typing import List, Dict
 
-# Configuration
-API_URL = "http://localhost:8001/chat"
-HEALTH_URL = "http://localhost:8001/health"
+# Configuration - defaults to port 8080, can be overridden via env
+DEFAULT_PORT = os.getenv("CHATBOT_PORT", "8080")
+API_URL = f"http://localhost:{DEFAULT_PORT}/chat"
+HEALTH_URL = f"http://localhost:{DEFAULT_PORT}/health"
 
 # ANSI Colors
 class Colors:

@@ -197,7 +197,7 @@ def generate_schedule() -> list[float]:
             timestamps.append(t)
 
     if len(timestamps) < TOTAL_REQUESTS:
-        print(f"   ⚠️  Warning: Could only schedule {len(timestamps)} requests")
+        print(f"   [WARNING] Could only schedule {len(timestamps)} requests")
 
     return sorted(timestamps)
 
@@ -333,7 +333,7 @@ SLA PERCENTILES
 async def main() -> None:
     """Main entry point."""
     print("\n" + "=" * 65)
-    print("🚀 LOAD TEST - Real-World Traffic Simulation")
+    print("LOAD TEST - Real-World Traffic Simulation")
     print("=" * 65)
 
     results = await run_traffic_simulation()

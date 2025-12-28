@@ -1,31 +1,60 @@
 """
 Chat endpoint with streaming response.
 
-Uses the provider-based architecture for hot-swappable LLM backends.
+This module provides the main chat API endpoint with:
+- Streaming responses (Server-Sent Events compatible)
+- RAG (Retrieval Augmented Generation) context
+- Request validation
+- Rate limiting (configured via main.py)
+- Comprehensive OpenAPI documentation
+- Background metrics tracking (shared with admin backend)
+
+Usage:
+    POST /chat
+    {
+        "message": "What is machine learning?",
+        "history": []
+    }
 """
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, status
 from fastapi.responses import StreamingResponse
 
-from app.config import settings, get_logger
-from app.models import ChatMessage, ChatRequest
-from app.state import AppState, get_app_state
-from app.services.rag import get_rag_context
+from app.config import get_logger, settings
+from app.exceptions import LLMError
+from app.models import ChatRequest, ErrorResponse
+from app.providers.metrics import metrics_provider
 from app.services.chat import build_prompt, generate_chat_stream
+from app.services.rag import get_rag_context
+from app.state import AppState, get_app_state
 
-logger = get_logger("chat_route")
+if TYPE_CHECKING:
+    from app.models import ChatMessage
+
+logger = get_logger("routes.chat")
 
 router = APIRouter(tags=["Chat"])
 
-# In-memory LRU cache for full responses
-# Dict[query_str, str]
-_response_cache: dict[str, str] = {}
 
+# =============================================================================
+# Response Headers
+# =============================================================================
+
+STREAMING_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "X-Accel-Buffering": "no",  # Disable nginx buffering
+    "Connection": "keep-alive",
+}
+
+
+# =============================================================================
+# Chat Endpoint
+# =============================================================================
 
 async def chat_endpoint(
     request: Request,
@@ -35,80 +64,104 @@ async def chat_endpoint(
     """
     Process chat request with RAG context and stream response.
     
-    Uses the configured LLM provider (Groq, Gemini, etc.) for generation.
+    This endpoint:
+    1. Validates the incoming request
+    2. Truncates history if needed (preserves user/model pairs)
+    3. Retrieves relevant RAG context
+    4. Builds a structured prompt
+    5. Streams the LLM response
+    
+    **Request Body:**
+    - `message`: User's message (required, 1-10000 chars)
+    - `history`: Conversation history (optional, max 20 messages)
+    
+    **Response:**
+    - Streams plain text chunks as they are generated
+    - Uses `text/plain` media type for broad compatibility
+    
+    **Headers:**
+    - `X-History-Truncated`: Present if history was truncated
+    - `Cache-Control: no-cache`: Prevents caching of streamed content
+    
+    **Rate Limiting:**
+    - Configured via RATE_LIMIT environment variable (default: 100/minute)
+    
+    Args:
+        request: FastAPI request object
+        chat_request: Validated chat request payload
+        state: Application state with providers
+    
+    Returns:
+        StreamingResponse with generated text chunks
+    
+    Raises:
+        LLMError: If the LLM provider is unavailable
+        ValidationError: If request validation fails
     """
     start_time = time.perf_counter()
     
-    # Get cache size from settings
-    response_cache_size = settings.RESPONSE_CACHE_SIZE if settings else 1000
-    max_history = settings.MAX_HISTORY_MESSAGES if settings else 10
+    # Get configuration
+    max_history = settings.MAX_HISTORY_MESSAGES
     
-    # Clean query for cache key
-    query_key = chat_request.message.strip().lower()
+    # Prepare history (truncate if needed while preserving pairs)
+    history = list(chat_request.history)
+    history_truncated = False
+    original_history_len = len(history)
 
-    # Check cache (only for simple queries with no history)
-    if len(chat_request.history) == 0 and query_key in _response_cache:
-        cached_response = _response_cache[query_key]
-        logger.info("Response Cache Hit: '%s'", query_key[:30])
-        
-        async def stream_cached():
-            # Simulate streaming for cached content
-            chunk_size = 50  # Larger chunks for faster delivery
-            for i in range(0, len(cached_response), chunk_size):
-                yield cached_response[i:i+chunk_size]
-                await asyncio.sleep(0.001)
-                
-        return StreamingResponse(
-            stream_cached(),
-            media_type="text/plain",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-                "X-Cache": "HIT",
-            },
-        )
-
-    # Truncate history if needed
-    history = chat_request.history
     if len(history) > max_history:
-        # Truncate to keep most recent messages while preserving user-assistant pairs
+        # Truncate to keep most recent messages while preserving pairs
         truncate_to = max_history - (max_history % 2)
-        logger.info("Truncating history from %d to %d messages", len(history), truncate_to)
+        logger.warning(
+            "History truncated from %d to %d messages - context may be lost",
+            len(history),
+            truncate_to,
+        )
         history = history[-truncate_to:]
+        history_truncated = True
 
     logger.info(
-        "Chat request received | message_len=%d | history_len=%d | provider=%s",
+        "Chat request | message_len=%d | history_len=%d (truncated=%s) | provider=%s",
         len(chat_request.message),
         len(history),
+        history_truncated,
         state.llm_provider.get_provider_name(),
     )
 
-    # Check LLM provider availability
+    # Validate LLM provider availability
     if not state.llm_provider.is_available():
-        logger.error("LLM provider not available: %s", state.llm_provider.get_provider_name())
-        raise HTTPException(status_code=503, detail="Chat service unavailable")
+        provider_name = state.llm_provider.get_provider_name()
+        logger.error("LLM provider not available: %s", provider_name)
+        raise LLMError(
+            message="Chat service temporarily unavailable",
+            details=f"Provider {provider_name} is not available",
+        )
 
     # Get RAG context
     rag_start = time.perf_counter()
     rag_results = await get_rag_context(chat_request.message, state, history)
-    rag_elapsed = (time.perf_counter() - rag_start) * 1000
+    rag_elapsed_ms = (time.perf_counter() - rag_start) * 1000
 
     logger.info(
         "RAG complete | results=%d | elapsed_ms=%.1f",
         len(rag_results),
-        rag_elapsed,
+        rag_elapsed_ms,
     )
 
     # Build prompt with RAG context
     prompt = build_prompt(chat_request.message, rag_results)
     logger.debug("Prompt constructed | length=%d", len(prompt))
 
-    async def stream_wrapper() -> AsyncIterator[str]:
-        """Wrapper to stream chunks and log timing."""
+    async def stream_response() -> AsyncIterator[str]:
+        """
+        Stream wrapper that logs timing metrics.
+        
+        Yields:
+            Text chunks from the LLM
+        """
         chunk_count = 0
         bytes_sent = 0
-        full_text = ""
         gen_start = time.perf_counter()
+        success = False
 
         try:
             async for chunk in generate_chat_stream(
@@ -119,33 +172,57 @@ async def chat_endpoint(
             ):
                 chunk_count += 1
                 bytes_sent += len(chunk.encode("utf-8"))
-                full_text += chunk
                 yield chunk
             
-            # Cache the full response if no history (new conversation)
-            if len(chat_request.history) == 0 and full_text:
-                if len(_response_cache) >= response_cache_size:
-                    _response_cache.pop(next(iter(_response_cache)))
-                _response_cache[query_key] = full_text
+            # Mark as successful if we completed without exception
+            success = True
 
         finally:
-            gen_elapsed = (time.perf_counter() - gen_start) * 1000
-            total_elapsed = (time.perf_counter() - start_time) * 1000
+            gen_elapsed_ms = (time.perf_counter() - gen_start) * 1000
+            total_elapsed_ms = (time.perf_counter() - start_time) * 1000
 
             logger.info(
-                "Stream complete | chunks=%d | bytes=%d | gen_ms=%.1f | total_ms=%.1f",
+                "Stream complete | chunks=%d | bytes=%d | gen_ms=%.1f | total_ms=%.1f | success=%s",
                 chunk_count,
                 bytes_sent,
-                gen_elapsed,
-                total_elapsed,
+                gen_elapsed_ms,
+                total_elapsed_ms,
+                success,
             )
+            
+            # Track successful requests in metrics (fire-and-forget, non-blocking)
+            # Uses asyncio.create_task to schedule without blocking the response
+            # This writes to the same Firestore collection read by admin dashboard
+            if success and chunk_count > 0:
+                asyncio.create_task(metrics_provider.increment_daily_hit())
+
+    # Build response headers
+    headers = dict(STREAMING_HEADERS)
+    
+    # Add truncation info header if applicable
+    if history_truncated:
+        headers["X-History-Truncated"] = (
+            f"true;original={original_history_len};kept={len(history)}"
+        )
 
     return StreamingResponse(
-        stream_wrapper(),
+        content=stream_response(),
         media_type="text/plain",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "X-Cache": "MISS",
-        },
+        headers=headers,
     )
+
+
+# =============================================================================
+# OpenAPI Documentation
+# =============================================================================
+
+# Note: The actual route is added in main.py with rate limiting.
+# This file provides the endpoint logic and is imported there.
+
+# Re-export dependencies for main.py
+__all__ = [
+    "chat_endpoint",
+    "ChatRequest",
+    "Depends",
+    "get_app_state",
+]

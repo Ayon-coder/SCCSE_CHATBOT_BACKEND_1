@@ -1,124 +1,272 @@
 """
-RAG (Retrieval Augmented Generation) service functions.
+RAG (Retrieval Augmented Generation) service.
 
-Uses the provider pattern for embedding generation and vector search.
+This module provides context retrieval functionality using vector similarity
+search. It uses the provider pattern for embedding generation and database
+queries.
+
+Key features:
+- Intelligent query filtering (skips greetings, short queries)
+- Provider-agnostic implementation
+- Comprehensive logging
+- Type-safe data classes
+
+Usage:
+    from app.services.rag import RAGService, get_rag_context
+    
+    results = await get_rag_context(query, app_state)
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import List, Optional
+import re
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol, Sequence, runtime_checkable
 
-from app.config import settings, get_logger
-from app.state import AppState
-from app.providers.database.interface import VectorSearchResult
+from app.config import get_logger, settings
 
-logger = get_logger("rag")
+if TYPE_CHECKING:
+    from app.providers.database.interface import VectorSearchResult
+    from app.state import AppState
 
-# In-memory LRU cache for RAG results
-# Dict[query_str, list[RAGResult]]
-_rag_cache: dict[str, list[RAGResult]] = {}
+logger = get_logger("services.rag")
 
 
-@dataclass
+# =============================================================================
+# Data Classes
+# =============================================================================
+
+@dataclass(frozen=True, slots=True)
 class RAGResult:
-    """Vector search result with cosine similarity score (0.0 to 1.0)."""
+    """
+    Vector search result with cosine similarity score.
+    
+    Attributes:
+        text: Retrieved document text
+        score: Similarity score (0.0 to 1.0, higher is better)
+        metadata: Optional document metadata
+    """
     text: str
     score: float
+    metadata: dict | None = None
+    
+    def __repr__(self) -> str:
+        text_preview = self.text[:50] + "..." if len(self.text) > 50 else self.text
+        return f"RAGResult(score={self.score:.3f}, text='{text_preview}')"
 
 
-def should_skip_rag(query: str, history: list) -> bool:
-    """
-    Determine if RAG should be skipped for this query.
-    
-    Skips if:
-    1. Query is very short (< 3 words)
-    2. Query is a common greeting/filler
-    """
-    if not query or not query.strip():
-        return True
-    
-    words = query.strip().split()
-    if len(words) < 3:
-        logger.debug("Skipping RAG: Short query (%d words)", len(words))
-        return True
-        
-    common_fillers = {
+@dataclass(frozen=True)
+class RAGConfig:
+    """Configuration for RAG retrieval."""
+    top_k: int = field(default_factory=lambda: settings.RAG_TOP_K)
+    similarity_threshold: float = field(default_factory=lambda: settings.RAG_SIMILARITY_THRESHOLD)
+    min_query_words: int = 3
+    skip_patterns: frozenset[str] = field(default_factory=lambda: frozenset({
         "hello", "hi", "hey",
         "thanks", "thank you", "ok", "okay",
         "bye", "goodbye", "good night",
         "who are you", "what is your name",
         "good morning", "good afternoon", "good evening",
         "how are you", "what's up",
-    }
+    }))
+
+
+# =============================================================================
+# RAG Service Class
+# =============================================================================
+
+class RAGService:
+    """
+    Service for retrieving context using RAG (Retrieval Augmented Generation).
+    
+    This class encapsulates all RAG-related logic including:
+    - Query filtering (skip greetings, short queries)
+    - Embedding generation
+    - Vector similarity search
+    - Result transformation
+    
+    Example:
+        >>> service = RAGService(state)
+        >>> results = await service.get_context("What is machine learning?")
+    """
+    
+    def __init__(
+        self,
+        state: "AppState",
+        config: RAGConfig | None = None,
+    ) -> None:
+        """
+        Initialize RAG service.
+        
+        Args:
+            state: Application state with providers
+            config: Optional custom configuration
+        """
+        self._state = state
+        self._config = config or RAGConfig()
+    
+    def should_skip_query(self, query: str) -> tuple[bool, str]:
+        """
+        Determine if RAG should be skipped for this query.
+        
+        Args:
+            query: User query string
+            
+        Returns:
+            Tuple of (should_skip, reason)
+        """
+        if not query or not query.strip():
+            return True, "Empty query"
+        
+        # Check word count
+        words = query.strip().split()
+        if len(words) < self._config.min_query_words:
+            return True, f"Short query ({len(words)} words)"
+        
+        # Check for common fillers
+        cleaned_query = query.strip().lower()
+        for pattern in self._config.skip_patterns:
+            if cleaned_query.startswith(pattern):
+                return True, f"Common greeting/filler: '{pattern}'"
+        
+        return False, ""
+    
+    def _check_providers(self) -> tuple[bool, str]:
+        """Check if required providers are available."""
+        if not self._state.embedding_provider.is_available():
+            return False, "Embedding provider not available"
+        if not self._state.database_provider.is_available():
+            return False, "Database provider not available"
+        return True, ""
+    
+    @staticmethod
+    def _convert_results(results: Sequence["VectorSearchResult"]) -> list[RAGResult]:
+        """Convert provider results to RAGResult format."""
+        return [
+            RAGResult(
+                text=r.text,
+                score=r.score,
+                metadata=r.metadata,
+            )
+            for r in results
+        ]
+    
+    async def get_context(
+        self,
+        query: str,
+        history: list | None = None,
+    ) -> list[RAGResult]:
+        """
+        Get relevant context for a user query.
+        
+        Args:
+            query: User query string
+            history: Optional conversation history (for future context-aware retrieval)
+            
+        Returns:
+            List of RAGResult objects sorted by relevance
+        """
+        # Check if we should skip RAG
+        should_skip, reason = self.should_skip_query(query)
+        if should_skip:
+            logger.debug("Skipping RAG: %s", reason)
+            return []
+        
+        # Check provider availability
+        available, error = self._check_providers()
+        if not available:
+            logger.warning("RAG skipped: %s", error)
+            return []
+        
+        # Generate embedding
+        try:
+            embedding = await self._state.embedding_provider.generate_embedding(query)
+            if not embedding:
+                logger.warning("RAG skipped: Failed to generate embedding")
+                return []
+        except Exception as e:
+            logger.error("Embedding generation failed: %s", e)
+            return []
+        
+        # Search vector store
+        try:
+            search_results = await self._state.database_provider.search_similar(
+                embedding=embedding,
+                top_k=self._config.top_k,
+                similarity_threshold=self._config.similarity_threshold,
+            )
+        except Exception as e:
+            logger.error("Vector search failed: %s", e)
+            return []
+        
+        # Convert and return results
+        results = self._convert_results(search_results)
+        
+        if results:
+            logger.info(
+                "RAG retrieved %d results (top score: %.3f)",
+                len(results),
+                results[0].score if results else 0,
+            )
+        
+        return results
+
+
+# =============================================================================
+# Convenience Functions (for backward compatibility)
+# =============================================================================
+
+def should_skip_rag(query: str, history: list | None = None) -> bool:
+    """
+    Determine if RAG should be skipped for this query.
+    
+    This is a convenience function for backward compatibility.
+    Consider using RAGService.should_skip_query() for more detail.
+    
+    Args:
+        query: User query string
+        history: Conversation history (unused, for API compatibility)
+        
+    Returns:
+        True if RAG should be skipped
+    """
+    config = RAGConfig()
+    
+    if not query or not query.strip():
+        return True
+    
+    words = query.strip().split()
+    if len(words) < config.min_query_words:
+        logger.debug("Skipping RAG: Short query (%d words)", len(words))
+        return True
     
     cleaned_query = query.strip().lower()
+    for pattern in config.skip_patterns:
+        if cleaned_query.startswith(pattern):
+            logger.debug("Skipping RAG: Common filler starts with '%s'", pattern)
+            return True
     
-    # Exact match or starts with common greeting (e.g. "Hello there")
-    if any(cleaned_query.startswith(f) for f in common_fillers):
-        logger.debug("Skipping RAG: Common filler starts with '%s'", cleaned_query[:20])
-        return True
-        
     return False
-
-
-def _convert_to_rag_results(results: List[VectorSearchResult]) -> List[RAGResult]:
-    """Convert provider results to RAGResult format."""
-    return [RAGResult(text=r.text, score=r.score) for r in results]
 
 
 async def get_rag_context(
     query: str,
-    state: AppState,
-    history: Optional[list] = None
-) -> List[RAGResult]:
+    state: "AppState",
+    history: list | None = None,
+) -> list[RAGResult]:
     """
-    Get RAG context for a user query with caching and skip logic.
+    Get RAG context for a user query.
     
-    Uses the embedding and database providers from AppState.
+    This is a convenience function that creates a RAGService instance
+    and retrieves context. For repeated calls, consider using RAGService
+    directly to avoid repeated instantiation.
+    
+    Args:
+        query: User query string
+        state: Application state with providers
+        history: Optional conversation history
+        
+    Returns:
+        List of RAGResult objects
     """
-    if should_skip_rag(query, history or []):
-        return []
-
-    # Check cache
-    cache_size = settings.RAG_CACHE_SIZE if settings else 1000
-    if query in _rag_cache:
-        logger.info("RAG Cache Hit: '%s'", query[:30])
-        # Move to end (LRU)
-        results = _rag_cache.pop(query)
-        _rag_cache[query] = results
-        return results
-
-    # Check provider availability
-    if not state.embedding_provider.is_available():
-        logger.warning("RAG skipped: Embedding provider not available")
-        return []
-
-    if not state.database_provider.is_available():
-        logger.debug("RAG skipped: Database provider not available")
-        return []
-
-    # Generate embedding
-    embedding = await state.embedding_provider.generate_embedding(query)
-    if not embedding:
-        logger.warning("RAG skipped: Failed to generate embedding")
-        return []
-
-    # Query vector store using provider
-    top_k = settings.RAG_TOP_K if settings else 2
-    threshold = settings.RAG_SIMILARITY_THRESHOLD if settings else 0.3
-    
-    search_results = await state.database_provider.search_similar(
-        embedding=embedding,
-        top_k=top_k,
-        similarity_threshold=threshold,
-    )
-    
-    # Convert to RAGResult format
-    results = _convert_to_rag_results(search_results)
-    
-    # Update cache with LRU eviction
-    if len(_rag_cache) >= cache_size:
-        _rag_cache.pop(next(iter(_rag_cache)))  # Remove first (oldest) item
-    
-    _rag_cache[query] = results
-    return results
+    service = RAGService(state)
+    return await service.get_context(query, history)

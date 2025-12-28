@@ -1,5 +1,4 @@
 import base64
-import json
 
 def generate_base64_creds():
     try:

@@ -7,7 +7,6 @@ the hot-swappable provider pattern for all external services.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
 
 from fastapi import Request
 
@@ -33,17 +32,21 @@ class AppState:
     system_instruction: str = field(default="You are a helpful AI assistant.")
     
     @classmethod
-    async def create(cls) -> AppState:
+    async def create(cls) -> "AppState":
         """
         Create and initialize application state.
         
         Returns:
             Initialized AppState instance
+        
+        Raises:
+            RuntimeError: If critical providers fail to initialize.
         """
         # Initialize database provider
         db_initialized = await database_provider.initialize()
         if not db_initialized:
-            logger.warning("Database provider failed to initialize - RAG will be unavailable")
+            logger.critical("Database provider failed to initialize. Aborting startup.")
+            raise RuntimeError("Critical Dependency Failed: Database Provider could not be initialized.")
         
         # Load system instruction
         system_instruction = cls._load_system_instruction()
@@ -70,7 +73,7 @@ class AppState:
     def _load_system_instruction() -> str:
         """Load system instruction from file."""
         try:
-            if settings and settings.SYSTEM_INSTRUCTION_PATH.exists():
+            if settings.SYSTEM_INSTRUCTION_PATH.exists():
                 content = settings.SYSTEM_INSTRUCTION_PATH.read_text(encoding="utf-8")
                 logger.info("System instruction loaded from %s", settings.SYSTEM_INSTRUCTION_PATH)
                 return content

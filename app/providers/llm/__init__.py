@@ -10,17 +10,15 @@ from .interface import LLMProviderInterface
 logger = get_logger("llm.provider")
 
 # Factory pattern - select implementation based on configuration
-_LLM_PROVIDER = settings.LLM_PROVIDER if settings else "groq"
-
-if _LLM_PROVIDER == "groq":
+if settings.LLM_PROVIDER == "groq":
     from .groq_impl import GroqLLMProvider
     llm_provider: LLMProviderInterface = GroqLLMProvider()
-    logger.info("LLM Provider: Groq (model: %s)", settings.GROQ_MODEL_ID if settings else "N/A")
-elif _LLM_PROVIDER == "gemini":
+    logger.info("LLM Provider: Groq (model: %s)", settings.GROQ_MODEL_ID)
+elif settings.LLM_PROVIDER == "gemini":
     from .gemini_impl import GeminiLLMProvider
     llm_provider: LLMProviderInterface = GeminiLLMProvider()
-    logger.info("LLM Provider: Gemini (model: %s)", settings.GEMINI_MODEL_ID if settings else "N/A")
+    logger.info("LLM Provider: Gemini (model: %s)", settings.GEMINI_MODEL_ID)
 else:
-    raise ValueError(f"Unknown LLM provider: {_LLM_PROVIDER}. Supported: groq, gemini")
+    raise ValueError(f"Unknown LLM provider: {settings.LLM_PROVIDER}. Supported: groq, gemini")
 
 __all__ = ["llm_provider", "LLMProviderInterface"]

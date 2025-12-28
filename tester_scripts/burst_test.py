@@ -275,11 +275,11 @@ def analyze_results(results: list[UserExperienceResult]) -> None:
 async def main() -> None:
     """Main entry point."""
     if not API_URL:
-        print("⚠️  Please set API_URL in the script!")
+        print("[WARNING] Please set API_URL in the script!")
         return
 
     print(f"\n🎯 Target: {API_URL}")
-    print(f"📝 Test: {NUM_REQUESTS} concurrent requests\n")
+    print(f"Test: {NUM_REQUESTS} concurrent requests\n")
 
     results = await run_test()
     analyze_results(results)
